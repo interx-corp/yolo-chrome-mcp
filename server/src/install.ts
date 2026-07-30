@@ -239,7 +239,23 @@ async function ensureHook(): Promise<"added" | "already" | "updated"> {
 // ---------- claude CLI registration ----------
 
 const CLAUDE_MCP_NAME = "yolo-chrome";
-const CLAUDE_MCP_COMMAND = ["npx", "-y", "yolo-chrome-mcp@latest"];
+
+// `npx yolo-chrome-mcp@latest` is the right thing to register for a published
+// install, and the wrong thing when setup runs out of a checkout: it would
+// point Claude Code at the public npm package instead of the build the user
+// just made, so a fork or a local patch silently never gets used. Detect that
+// case and register the running server by absolute path instead.
+//
+// `process.execPath` rather than "node": setup may be launched from a context
+// whose PATH does not carry the node that is executing this file.
+function resolveClaudeMcpCommand(): string[] {
+  const entry = fileURLToPath(import.meta.url);
+  const installedAsDependency = entry.split(/[\\/]/).includes("node_modules");
+  if (installedAsDependency) return ["npx", "-y", "yolo-chrome-mcp@latest"];
+  return [process.execPath, join(dirname(entry), "index.js")];
+}
+
+const CLAUDE_MCP_COMMAND = resolveClaudeMcpCommand();
 
 function hasClaudeCli(): boolean {
   const probe = spawnSync(platform() === "win32" ? "where" : "which", ["claude"], {
@@ -248,13 +264,57 @@ function hasClaudeCli(): boolean {
   return probe.status === 0;
 }
 
-function isAlreadyRegistered(): boolean {
-  const probe = spawnSync("claude", ["mcp", "list"], { encoding: "utf8" });
-  if (probe.status !== 0) return false;
-  return new RegExp(`^${CLAUDE_MCP_NAME}:`, "m").test(probe.stdout ?? "");
+type Registration =
+  | { present: false }
+  | { present: true; command: string; args: string; scope: string; removeHint: string };
+
+// `claude mcp get` prints the registration in fields, unlike `claude mcp list`:
+//   Scope: User config (available in all your projects)
+//   Command: node
+//   Args: /path/to/server/dist/index.js
+//   To remove this server, run: claude mcp remove yolo-chrome -s user
+// Read command and args separately so the comparison below can be exact — a
+// substring test over the rendered line would call `node x/index.js setup`
+// equivalent to `node x/index.js`. The remove line is captured verbatim rather
+// than reconstructed, because only the CLI knows which scope the entry is in.
+function readRegistration(): Registration {
+  const probe = spawnSync("claude", ["mcp", "get", CLAUDE_MCP_NAME], { encoding: "utf8" });
+  if (probe.status !== 0) return { present: false };
+  const out = probe.stdout ?? "";
+  const field = (name: string): string =>
+    (out.match(new RegExp(`^\\s*${name}:\\s*(.*)$`, "m"))?.[1] ?? "").trim();
+
+  const command = field("Command");
+  if (!command) return { present: false };
+  return {
+    present: true,
+    command,
+    args: field("Args"),
+    scope: field("Scope"),
+    removeHint:
+      out.match(/^To remove this server, run:\s*(.*)$/m)?.[1]?.trim() ??
+      `claude mcp remove ${CLAUDE_MCP_NAME}`,
+  };
 }
 
-type RegisterOutcome = "registered" | "already" | "no-cli" | "failed";
+// Printed for a human to paste, so every argument has to survive a shell. Since
+// the command stopped being a fixed `npx …` literal it can carry a checkout path
+// with spaces, and process.execPath has them on Windows.
+function shellQuote(parts: string[]): string {
+  const windows = platform() === "win32";
+  return parts
+    .map((p) => {
+      if (/^[A-Za-z0-9._/@:+=-]+$/.test(p)) return p;
+      // cmd.exe treats a single quote as an ordinary character and only groups
+      // on double quotes, so POSIX quoting would leave the path split there.
+      return windows ? `"${p.replaceAll('"', '""')}"` : `'${p.replaceAll("'", `'\\''`)}'`;
+    })
+    .join(" ");
+}
+
+const ADD_COMMAND_HINT = `claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${shellQuote(CLAUDE_MCP_COMMAND)}`;
+
+type RegisterOutcome = "registered" | "already" | "mismatch" | "no-cli" | "failed";
 
 function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   if (!hasClaudeCli()) {
@@ -263,15 +323,61 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
       message:
         `  • 'claude' CLI not found on PATH. Skipping auto-registration.\n` +
         `    Once Claude Code is installed, register manually with:\n\n` +
-        `        claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${CLAUDE_MCP_COMMAND.join(" ")}\n`,
+        `        ${ADD_COMMAND_HINT}\n`,
     };
   }
-  if (isAlreadyRegistered()) {
+
+  const existing = readRegistration();
+  if (existing.present) {
+    const registered = [existing.command, existing.args].filter(Boolean).join(" ");
+    const looksRight = registered === CLAUDE_MCP_COMMAND.join(" ");
+
+    // `claude mcp get` renders Args as one space-joined line, so the rendering
+    // is ambiguous whenever our own command contains a space: a registration
+    // split at that space — precisely what the old unquoted fallback text
+    // produced on Windows — renders identically to a correct one. Report what
+    // can be observed rather than claiming an equivalence that cannot be.
+    const unverifiable = looksRight && CLAUDE_MCP_COMMAND.some((part) => /\s/.test(part));
+
+    if (looksRight && !unverifiable) {
+      return {
+        outcome: "already",
+        message: `  ✓ '${CLAUDE_MCP_NAME}' is already registered against this build (no change).\n`,
+      };
+    }
+    if (unverifiable) {
+      return {
+        outcome: "mismatch",
+        message:
+          `  • '${CLAUDE_MCP_NAME}' looks like it points at this build, but that cannot be\n` +
+          `    confirmed: the path contains a space, and 'claude mcp get' prints the\n` +
+          `    arguments as one line, so a registration split at that space looks the same.\n\n` +
+          `      registered: ${registered}\n` +
+          `      scope:      ${existing.scope || "(unknown)"}\n\n` +
+          `    If Chrome tools do not work, re-register to be sure:\n\n` +
+          `        ${existing.removeHint}\n` +
+          `        ${ADD_COMMAND_HINT}\n`,
+      };
+    }
+    // Report, do not rewrite. An existing entry can live in a local or project
+    // scope this command does not own, and `claude mcp add` has no overwrite
+    // flag — so "fixing" it means deleting someone's config and hoping the
+    // re-add succeeds. Skipping silently is the other wrong answer: setup would
+    // look like it worked while Claude Code kept running a different install.
     return {
-      outcome: "already",
-      message: `  ✓ '${CLAUDE_MCP_NAME}' is already registered with Claude Code (no change).\n`,
+      outcome: "mismatch",
+      message:
+        `  ⚠ '${CLAUDE_MCP_NAME}' is registered against a different command, so Claude Code\n` +
+        `    will NOT run the build you just made.\n\n` +
+        `      registered: ${registered}\n` +
+        `      scope:      ${existing.scope || "(unknown)"}\n` +
+        `      this build: ${CLAUDE_MCP_COMMAND.join(" ")}\n\n` +
+        `    setup does not touch an existing registration. Re-point it with:\n\n` +
+        `        ${existing.removeHint}\n` +
+        `        ${ADD_COMMAND_HINT}\n`,
     };
   }
+
   const res = spawnSync(
     "claude",
     ["mcp", "add", "--scope", "user", CLAUDE_MCP_NAME, "--", ...CLAUDE_MCP_COMMAND],
@@ -284,7 +390,7 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
         `  ⚠ 'claude mcp add' exited with status ${res.status}.\n` +
         `    stderr: ${(res.stderr ?? "").trim() || "(empty)"}\n` +
         `    You can retry manually:\n\n` +
-        `        claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${CLAUDE_MCP_COMMAND.join(" ")}\n`,
+        `        ${ADD_COMMAND_HINT}\n`,
     };
   }
   return {
