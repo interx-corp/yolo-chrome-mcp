@@ -330,10 +330,33 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   const existing = readRegistration();
   if (existing.present) {
     const registered = [existing.command, existing.args].filter(Boolean).join(" ");
-    if (registered === CLAUDE_MCP_COMMAND.join(" ")) {
+    const looksRight = registered === CLAUDE_MCP_COMMAND.join(" ");
+
+    // `claude mcp get` renders Args as one space-joined line, so the rendering
+    // is ambiguous whenever our own command contains a space: a registration
+    // split at that space — precisely what the old unquoted fallback text
+    // produced on Windows — renders identically to a correct one. Report what
+    // can be observed rather than claiming an equivalence that cannot be.
+    const unverifiable = looksRight && CLAUDE_MCP_COMMAND.some((part) => /\s/.test(part));
+
+    if (looksRight && !unverifiable) {
       return {
         outcome: "already",
         message: `  ✓ '${CLAUDE_MCP_NAME}' is already registered against this build (no change).\n`,
+      };
+    }
+    if (unverifiable) {
+      return {
+        outcome: "mismatch",
+        message:
+          `  • '${CLAUDE_MCP_NAME}' looks like it points at this build, but that cannot be\n` +
+          `    confirmed: the path contains a space, and 'claude mcp get' prints the\n` +
+          `    arguments as one line, so a registration split at that space looks the same.\n\n` +
+          `      registered: ${registered}\n` +
+          `      scope:      ${existing.scope || "(unknown)"}\n\n` +
+          `    If Chrome tools do not work, re-register to be sure:\n\n` +
+          `        ${existing.removeHint}\n` +
+          `        ${ADD_COMMAND_HINT}\n`,
       };
     }
     // Report, do not rewrite. An existing entry can live in a local or project
