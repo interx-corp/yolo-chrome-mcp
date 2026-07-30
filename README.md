@@ -59,6 +59,10 @@ absolute path. Only an install that actually lives under `node_modules` — an
 `npx` or MCPB install — registers `npx -y yolo-chrome-mcp@latest`, so this
 never silently points you back at the public package.
 
+If `yolo-chrome` is already registered against a different command — the npm
+package, or another clone — setup re-points it at this checkout and prints the
+before and after. It leaves a matching registration untouched.
+
 Verify with `claude mcp list`: the `yolo-chrome` entry should name your clone's
 `server/dist/index.js`. `git pull && npm run build` picks up later changes; no
 re-registration needed, because the registered path does not move.

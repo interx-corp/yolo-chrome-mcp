@@ -264,13 +264,36 @@ function hasClaudeCli(): boolean {
   return probe.status === 0;
 }
 
-function isAlreadyRegistered(): boolean {
+type Registration = { present: false } | { present: true; matches: boolean; line: string };
+
+// `claude mcp list` prints one line per server:
+//   yolo-chrome: node /path/to/server/dist/index.js - ✔ Connected
+// Test for the command as a substring rather than parsing the decoration around
+// it, so a change to that decoration cannot make a correct entry look stale.
+function readRegistration(): Registration {
   const probe = spawnSync("claude", ["mcp", "list"], { encoding: "utf8" });
-  if (probe.status !== 0) return false;
-  return new RegExp(`^${CLAUDE_MCP_NAME}:`, "m").test(probe.stdout ?? "");
+  if (probe.status !== 0) return { present: false };
+  const line = (probe.stdout ?? "").split("\n").find((l) => l.startsWith(`${CLAUDE_MCP_NAME}:`));
+  if (!line) return { present: false };
+  return {
+    present: true,
+    matches: line.includes(CLAUDE_MCP_COMMAND.join(" ")),
+    line: line.trim(),
+  };
 }
 
-type RegisterOutcome = "registered" | "already" | "no-cli" | "failed";
+// This string is printed for a human to paste, so every argument has to survive
+// a shell. Since the command stopped being a fixed `npx …` literal it can carry
+// a checkout path with spaces, and process.execPath has them on Windows.
+function shellQuote(parts: string[]): string {
+  return parts
+    .map((p) => (/^[A-Za-z0-9._/@:+=-]+$/.test(p) ? p : `'${p.replaceAll("'", `'\\''`)}'`))
+    .join(" ");
+}
+
+const ADD_COMMAND_HINT = `claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${shellQuote(CLAUDE_MCP_COMMAND)}`;
+
+type RegisterOutcome = "registered" | "updated" | "already" | "no-cli" | "failed";
 
 function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   if (!hasClaudeCli()) {
@@ -279,15 +302,25 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
       message:
         `  • 'claude' CLI not found on PATH. Skipping auto-registration.\n` +
         `    Once Claude Code is installed, register manually with:\n\n` +
-        `        claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${CLAUDE_MCP_COMMAND.join(" ")}\n`,
+        `        ${ADD_COMMAND_HINT}\n`,
     };
   }
-  if (isAlreadyRegistered()) {
+
+  const existing = readRegistration();
+  if (existing.present && existing.matches) {
     return {
       outcome: "already",
       message: `  ✓ '${CLAUDE_MCP_NAME}' is already registered with Claude Code (no change).\n`,
     };
   }
+
+  // An entry pointing somewhere else is the case that matters. Treating it as
+  // "already registered" would leave Claude Code aimed at a different install
+  // than the one just built — which is the whole reason someone runs setup from
+  // a checkout. `claude mcp add` has no overwrite flag, so remove first.
+  const replaced = existing.present ? existing.line : null;
+  if (replaced) spawnSync("claude", ["mcp", "remove", CLAUDE_MCP_NAME], { stdio: "ignore" });
+
   const res = spawnSync(
     "claude",
     ["mcp", "add", "--scope", "user", CLAUDE_MCP_NAME, "--", ...CLAUDE_MCP_COMMAND],
@@ -296,11 +329,23 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   if (res.status !== 0) {
     return {
       outcome: "failed",
+      // If the remove landed and the add did not, there is now no entry at all.
+      // Say so, and print what was there, so it can be put back by hand.
       message:
         `  ⚠ 'claude mcp add' exited with status ${res.status}.\n` +
+        (replaced ? `    The previous entry was already removed: ${replaced}\n` : "") +
         `    stderr: ${(res.stderr ?? "").trim() || "(empty)"}\n` +
         `    You can retry manually:\n\n` +
-        `        claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${CLAUDE_MCP_COMMAND.join(" ")}\n`,
+        `        ${ADD_COMMAND_HINT}\n`,
+    };
+  }
+  if (replaced) {
+    return {
+      outcome: "updated",
+      message:
+        `  ✓ Re-pointed '${CLAUDE_MCP_NAME}' at this checkout (--scope user).\n` +
+        `    Was: ${replaced}\n` +
+        `    Now: ${CLAUDE_MCP_COMMAND.join(" ")}\n`,
     };
   }
   return {
