@@ -42,6 +42,27 @@ This is the exact same command the extension popup shows (with a one-click Copy 
   # Then load extension/dist via chrome://extensions → Load unpacked
   ```
 
+### InterX team install
+
+InterX runs this from the company fork, not from npm, so the team gets fixes
+before they are released upstream — currently the MCP `2026-07-28` protocol
+revision (see DEV-1665).
+
+```bash
+git clone https://github.com/interx-corp/yolo-chrome-mcp
+cd yolo-chrome-mcp && npm install && npm run build
+node server/dist/index.js setup
+```
+
+`setup` run from a checkout registers **that build** with Claude Code by
+absolute path. Only an install that actually lives under `node_modules` — an
+`npx` or MCPB install — registers `npx -y yolo-chrome-mcp@latest`, so this
+never silently points you back at the public package.
+
+Verify with `claude mcp list`: the `yolo-chrome` entry should name your clone's
+`server/dist/index.js`. `git pull && npm run build` picks up later changes; no
+re-registration needed, because the registered path does not move.
+
 ## How it works
 
 ```

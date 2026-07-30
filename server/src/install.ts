@@ -239,7 +239,23 @@ async function ensureHook(): Promise<"added" | "already" | "updated"> {
 // ---------- claude CLI registration ----------
 
 const CLAUDE_MCP_NAME = "yolo-chrome";
-const CLAUDE_MCP_COMMAND = ["npx", "-y", "yolo-chrome-mcp@latest"];
+
+// `npx yolo-chrome-mcp@latest` is the right thing to register for a published
+// install, and the wrong thing when setup runs out of a checkout: it would
+// point Claude Code at the public npm package instead of the build the user
+// just made, so a fork or a local patch silently never gets used. Detect that
+// case and register the running server by absolute path instead.
+//
+// `process.execPath` rather than "node": setup may be launched from a context
+// whose PATH does not carry the node that is executing this file.
+function resolveClaudeMcpCommand(): string[] {
+  const entry = fileURLToPath(import.meta.url);
+  const installedAsDependency = entry.split(/[\\/]/).includes("node_modules");
+  if (installedAsDependency) return ["npx", "-y", "yolo-chrome-mcp@latest"];
+  return [process.execPath, join(dirname(entry), "index.js")];
+}
+
+const CLAUDE_MCP_COMMAND = resolveClaudeMcpCommand();
 
 function hasClaudeCli(): boolean {
   const probe = spawnSync(platform() === "win32" ? "where" : "which", ["claude"], {
