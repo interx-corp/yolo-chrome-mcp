@@ -60,8 +60,10 @@ absolute path. Only an install that actually lives under `node_modules` — an
 never silently points you back at the public package.
 
 If `yolo-chrome` is already registered against a different command — the npm
-package, or another clone — setup re-points it at this checkout and prints the
-before and after. It leaves a matching registration untouched.
+package, or another clone — setup does **not** rewrite it. That entry may live
+in a scope setup does not own, and re-pointing it would mean deleting config it
+did not create. Instead it prints what is registered, what this build is, and
+the two commands to switch. Run those and you are done.
 
 Verify with `claude mcp list`: the `yolo-chrome` entry should name your clone's
 `server/dist/index.js`. `git pull && npm run build` picks up later changes; no

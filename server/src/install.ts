@@ -264,36 +264,57 @@ function hasClaudeCli(): boolean {
   return probe.status === 0;
 }
 
-type Registration = { present: false } | { present: true; matches: boolean; line: string };
+type Registration =
+  | { present: false }
+  | { present: true; command: string; args: string; scope: string; removeHint: string };
 
-// `claude mcp list` prints one line per server:
-//   yolo-chrome: node /path/to/server/dist/index.js - ✔ Connected
-// Test for the command as a substring rather than parsing the decoration around
-// it, so a change to that decoration cannot make a correct entry look stale.
+// `claude mcp get` prints the registration in fields, unlike `claude mcp list`:
+//   Scope: User config (available in all your projects)
+//   Command: node
+//   Args: /path/to/server/dist/index.js
+//   To remove this server, run: claude mcp remove yolo-chrome -s user
+// Read command and args separately so the comparison below can be exact — a
+// substring test over the rendered line would call `node x/index.js setup`
+// equivalent to `node x/index.js`. The remove line is captured verbatim rather
+// than reconstructed, because only the CLI knows which scope the entry is in.
 function readRegistration(): Registration {
-  const probe = spawnSync("claude", ["mcp", "list"], { encoding: "utf8" });
+  const probe = spawnSync("claude", ["mcp", "get", CLAUDE_MCP_NAME], { encoding: "utf8" });
   if (probe.status !== 0) return { present: false };
-  const line = (probe.stdout ?? "").split("\n").find((l) => l.startsWith(`${CLAUDE_MCP_NAME}:`));
-  if (!line) return { present: false };
+  const out = probe.stdout ?? "";
+  const field = (name: string): string =>
+    (out.match(new RegExp(`^\\s*${name}:\\s*(.*)$`, "m"))?.[1] ?? "").trim();
+
+  const command = field("Command");
+  if (!command) return { present: false };
   return {
     present: true,
-    matches: line.includes(CLAUDE_MCP_COMMAND.join(" ")),
-    line: line.trim(),
+    command,
+    args: field("Args"),
+    scope: field("Scope"),
+    removeHint:
+      out.match(/^To remove this server, run:\s*(.*)$/m)?.[1]?.trim() ??
+      `claude mcp remove ${CLAUDE_MCP_NAME}`,
   };
 }
 
-// This string is printed for a human to paste, so every argument has to survive
-// a shell. Since the command stopped being a fixed `npx …` literal it can carry
-// a checkout path with spaces, and process.execPath has them on Windows.
+// Printed for a human to paste, so every argument has to survive a shell. Since
+// the command stopped being a fixed `npx …` literal it can carry a checkout path
+// with spaces, and process.execPath has them on Windows.
 function shellQuote(parts: string[]): string {
+  const windows = platform() === "win32";
   return parts
-    .map((p) => (/^[A-Za-z0-9._/@:+=-]+$/.test(p) ? p : `'${p.replaceAll("'", `'\\''`)}'`))
+    .map((p) => {
+      if (/^[A-Za-z0-9._/@:+=-]+$/.test(p)) return p;
+      // cmd.exe treats a single quote as an ordinary character and only groups
+      // on double quotes, so POSIX quoting would leave the path split there.
+      return windows ? `"${p.replaceAll('"', '""')}"` : `'${p.replaceAll("'", `'\\''`)}'`;
+    })
     .join(" ");
 }
 
 const ADD_COMMAND_HINT = `claude mcp add --scope user ${CLAUDE_MCP_NAME} -- ${shellQuote(CLAUDE_MCP_COMMAND)}`;
 
-type RegisterOutcome = "registered" | "updated" | "already" | "no-cli" | "failed";
+type RegisterOutcome = "registered" | "already" | "mismatch" | "no-cli" | "failed";
 
 function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   if (!hasClaudeCli()) {
@@ -307,19 +328,32 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   }
 
   const existing = readRegistration();
-  if (existing.present && existing.matches) {
+  if (existing.present) {
+    const registered = [existing.command, existing.args].filter(Boolean).join(" ");
+    if (registered === CLAUDE_MCP_COMMAND.join(" ")) {
+      return {
+        outcome: "already",
+        message: `  ✓ '${CLAUDE_MCP_NAME}' is already registered against this build (no change).\n`,
+      };
+    }
+    // Report, do not rewrite. An existing entry can live in a local or project
+    // scope this command does not own, and `claude mcp add` has no overwrite
+    // flag — so "fixing" it means deleting someone's config and hoping the
+    // re-add succeeds. Skipping silently is the other wrong answer: setup would
+    // look like it worked while Claude Code kept running a different install.
     return {
-      outcome: "already",
-      message: `  ✓ '${CLAUDE_MCP_NAME}' is already registered with Claude Code (no change).\n`,
+      outcome: "mismatch",
+      message:
+        `  ⚠ '${CLAUDE_MCP_NAME}' is registered against a different command, so Claude Code\n` +
+        `    will NOT run the build you just made.\n\n` +
+        `      registered: ${registered}\n` +
+        `      scope:      ${existing.scope || "(unknown)"}\n` +
+        `      this build: ${CLAUDE_MCP_COMMAND.join(" ")}\n\n` +
+        `    setup does not touch an existing registration. Re-point it with:\n\n` +
+        `        ${existing.removeHint}\n` +
+        `        ${ADD_COMMAND_HINT}\n`,
     };
   }
-
-  // An entry pointing somewhere else is the case that matters. Treating it as
-  // "already registered" would leave Claude Code aimed at a different install
-  // than the one just built — which is the whole reason someone runs setup from
-  // a checkout. `claude mcp add` has no overwrite flag, so remove first.
-  const replaced = existing.present ? existing.line : null;
-  if (replaced) spawnSync("claude", ["mcp", "remove", CLAUDE_MCP_NAME], { stdio: "ignore" });
 
   const res = spawnSync(
     "claude",
@@ -329,23 +363,11 @@ function registerWithClaude(): { outcome: RegisterOutcome; message: string } {
   if (res.status !== 0) {
     return {
       outcome: "failed",
-      // If the remove landed and the add did not, there is now no entry at all.
-      // Say so, and print what was there, so it can be put back by hand.
       message:
         `  ⚠ 'claude mcp add' exited with status ${res.status}.\n` +
-        (replaced ? `    The previous entry was already removed: ${replaced}\n` : "") +
         `    stderr: ${(res.stderr ?? "").trim() || "(empty)"}\n` +
         `    You can retry manually:\n\n` +
         `        ${ADD_COMMAND_HINT}\n`,
-    };
-  }
-  if (replaced) {
-    return {
-      outcome: "updated",
-      message:
-        `  ✓ Re-pointed '${CLAUDE_MCP_NAME}' at this checkout (--scope user).\n` +
-        `    Was: ${replaced}\n` +
-        `    Now: ${CLAUDE_MCP_COMMAND.join(" ")}\n`,
     };
   }
   return {
